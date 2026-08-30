@@ -65,6 +65,8 @@
 #include <QWidgetAction>
 #include <qlistwidget.h>
 
+#include <algorithm>
+
 static const char *kFileUrlProtocol = "file://";
 static const char *kFilesUrlDelimiter = ",file://";
 static const int kRecordingTimerIntervalMs = 1000;
@@ -83,6 +85,17 @@ static bool isTransitionClipboardClip(const Mlt::ClipInfo &info)
 {
     return info.producer && info.producer->is_valid()
            && info.producer->get(kShotcutTransitionProperty);
+}
+
+// Lift/remove later clips first so remaining indices stay valid. Avoids a
+// full-timeline UUID scan per selected clip.
+static void sortSelectionForRemoval(QList<QPoint> &clips)
+{
+    std::sort(clips.begin(), clips.end(), [](const QPoint &a, const QPoint &b) {
+        if (a.y() != b.y())
+            return a.y() > b.y();
+        return a.x() > b.x();
+    });
 }
 
 static int transitionClipboardDuration(const Mlt::ClipInfo &info)
@@ -3010,17 +3023,25 @@ void TimelineDock::removeSelection(bool withCopy)
     }
 
     // Ripple delete
-    int n = selection().size();
+    QList<QPoint> clips = selection();
+    int n = clips.size();
     if (n > 1) {
         if (withCopy)
             MAIN.undoStack()->beginMacro(tr("Cut %1 from timeline").arg(n));
         else
             MAIN.undoStack()->beginMacro(tr("Remove %1 from timeline").arg(n));
     }
-    int trackIndex, clipIndex;
-    for (const auto &uuid : selectionUuids()) {
-        m_model.findClipByUuid(uuid, trackIndex, clipIndex);
-        remove(trackIndex, clipIndex, n > 1);
+    if (Settings.timelineRippleAllTracks()) {
+        // Ripple-all mutates other tracks, so indices go stale; find by UUID.
+        int trackIndex, clipIndex;
+        for (const auto &uuid : selectionUuids()) {
+            m_model.findClipByUuid(uuid, trackIndex, clipIndex);
+            remove(trackIndex, clipIndex, n > 1);
+        }
+    } else {
+        sortSelectionForRemoval(clips);
+        for (const auto &clip : std::as_const(clips))
+            remove(clip.y(), clip.x(), n > 1);
     }
     if (n > 1)
         MAIN.undoStack()->endMacro();
@@ -3041,14 +3062,13 @@ void TimelineDock::liftSelection()
         selectClipUnderPlayhead();
     if (selection().isEmpty())
         return;
-    int n = selection().size();
+    QList<QPoint> clips = selection();
+    int n = clips.size();
     if (n > 1)
         MAIN.undoStack()->beginMacro(tr("Lift %1 from timeline").arg(n));
-    int trackIndex, clipIndex;
-    for (const auto &uuid : selectionUuids()) {
-        m_model.findClipByUuid(uuid, trackIndex, clipIndex);
-        lift(trackIndex, clipIndex, n > 1);
-    }
+    sortSelectionForRemoval(clips);
+    for (const auto &clip : std::as_const(clips))
+        lift(clip.y(), clip.x(), n > 1);
     if (n > 1)
         MAIN.undoStack()->endMacro();
 }

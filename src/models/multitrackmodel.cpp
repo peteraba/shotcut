@@ -1718,14 +1718,15 @@ void MultitrackModel::liftClip(int trackIndex, int clipIndex)
             // transition (MLT mix clip). So, we null mlt_mix to prevent it.
             clearMixReferences(trackIndex, clipIndex);
 
-            int duration = playlist.clip_length(clipIndex);
+            // In-place blank so later clips keep their indexes. remove+insert
+            // was needed when moveClip reparents a cut.
             emit removing(playlist.get_clip(clipIndex));
-            beginRemoveRows(index(trackIndex), clipIndex, clipIndex);
-            playlist.remove(clipIndex);
-            endRemoveRows();
-            beginInsertRows(index(trackIndex), clipIndex, clipIndex);
-            playlist.insert_blank(clipIndex, duration - 1);
-            endInsertRows();
+            delete playlist.replace_with_blank(clipIndex);
+
+            QModelIndex modelIndex = createIndex(clipIndex, 0, trackIndex);
+            QVector<int> roles;
+            roles << ResourceRole << ServiceRole << IsBlankRole << IsTransitionRole;
+            emit dataChanged(modelIndex, modelIndex, roles);
 
             consolidateBlanks(playlist, trackIndex);
 

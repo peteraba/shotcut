@@ -159,6 +159,17 @@ private:
     QList<Overwritten> m_overwritten;
 };
 
+// Lift/remove keep the producer so redo does not serialize XML.
+struct ClipSnapshot
+{
+    int start = -1;
+    int frame_in = -1;
+    int frame_out = -1;
+    int group = -1;
+    QUuid uuid;
+    Mlt::Producer producer;
+};
+
 class LiftCommand : public QUndoCommand
 {
 public:
@@ -170,7 +181,7 @@ private:
     MultitrackModel &m_model;
     int m_trackIndex;
     int m_clipIndex;
-    UndoHelper m_undoHelper;
+    ClipSnapshot m_clip;
 };
 
 class RemoveCommand : public QUndoCommand
@@ -195,6 +206,7 @@ private:
     int m_markerRemoveStart;
     int m_markerRemoveEnd;
     QList<Markers::Marker> m_markers;
+    ClipSnapshot m_clip;
 };
 
 class GroupCommand : public QUndoCommand
