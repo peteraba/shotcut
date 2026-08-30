@@ -103,6 +103,50 @@ static void reconnectTransitionsAround(MultitrackModel &model, int trackIndex, i
     }
 }
 
+static bool snapshotPlaylistClip(MultitrackModel &model,
+                                 int trackIndex,
+                                 int clipIndex,
+                                 ClipSnapshot &out)
+{
+    auto info = model.getClipInfo(trackIndex, clipIndex);
+    if (!info || !info->producer || !info->producer->is_valid() || !info->cut)
+        return false;
+    out.start = info->start;
+    out.frame_in = info->frame_in;
+    out.frame_out = info->frame_out;
+    out.group = info->cut->property_exists(kShotcutGroupProperty)
+                    ? info->cut->get_int(kShotcutGroupProperty)
+                    : -1;
+    out.uuid = MLT.ensureHasUuid(*info->cut);
+    if (info->cut->is_blank())
+        return true;
+    out.producer = Mlt::Producer(info->producer);
+    return out.producer.is_valid();
+}
+
+static bool restorePlaylistClip(MultitrackModel &model,
+                                int trackIndex,
+                                const ClipSnapshot &clip,
+                                bool insert)
+{
+    if (!clip.producer.is_valid()) {
+        reportUndoFailure(QStringLiteral("Cannot restore clip without stored producer %1")
+                              .arg(clip.uuid.toString()));
+        return false;
+    }
+    Mlt::Producer restored(clip.producer);
+    prepareRestoredProducer(restored);
+    restored.set_in_and_out(clip.frame_in, clip.frame_out);
+    MLT.setUuid(restored, clip.uuid);
+    if (insert)
+        model.insertClip(trackIndex, restored, clip.start, false, false);
+    else
+        model.overwrite(trackIndex, restored, clip.start, false);
+    applyMovedClipIdentity(model, trackIndex, clip.start, clip.uuid, clip.group);
+    reconnectTransitionsAround(model, trackIndex, clip.start);
+    return true;
+}
+
 static int producerPlaytime(Mlt::Producer &clip)
 {
     if (clip.type() == mlt_service_playlist_type) {
@@ -477,27 +521,30 @@ LiftCommand::LiftCommand(MultitrackModel &model, int trackIndex, int clipIndex, 
     , m_model(model)
     , m_trackIndex(qBound(0, trackIndex, qMax(model.rowCount() - 1, 0)))
     , m_clipIndex(clipIndex)
-    , m_undoHelper(m_model)
 {
     setText(QObject::tr("Lift from track"));
-    // Incremental undo of one clip. RestoreTracks rebuilt the whole track.
-    m_undoHelper.setHints(UndoHelper::SkipXML);
-    scopeUndoToTrack(m_undoHelper, m_trackIndex);
-    storeClipXml(m_undoHelper, m_model, m_trackIndex, m_clipIndex);
 }
 
 void LiftCommand::redo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "clipIndex" << m_clipIndex;
-    m_undoHelper.recordBeforeState();
-    m_model.liftClip(m_trackIndex, m_clipIndex);
-    m_undoHelper.recordAfterState();
+    if (!m_clip.producer.is_valid()) {
+        if (!snapshotPlaylistClip(m_model, m_trackIndex, m_clipIndex, m_clip)
+            || !m_clip.producer.is_valid()) {
+            reportUndoFailure(QStringLiteral("Unable to snapshot lifted clip %1 %2")
+                                  .arg(m_trackIndex)
+                                  .arg(m_clipIndex));
+        }
+        m_model.liftClip(m_trackIndex, m_clipIndex);
+        return;
+    }
+    m_model.liftClip(m_trackIndex, m_model.clipIndex(m_trackIndex, m_clip.start));
 }
 
 void LiftCommand::undo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "clipIndex" << m_clipIndex;
-    m_undoHelper.undoChanges();
+    restorePlaylistClip(m_model, m_trackIndex, m_clip, false);
 }
 
 RemoveCommand::RemoveCommand(MultitrackModel &model,
@@ -517,19 +564,27 @@ RemoveCommand::RemoveCommand(MultitrackModel &model,
     , m_markerRemoveEnd(-1)
 {
     setText(QObject::tr("Remove from track"));
-    // Ripple-all still shifts every track, so keep RestoreTracks. Else one clip.
-    if (m_rippleAllTracks) {
+    if (m_rippleAllTracks)
         m_undoHelper.setHints(UndoHelper::RestoreTracks);
-    } else {
-        m_undoHelper.setHints(UndoHelper::SkipXML);
-        scopeUndoToTrack(m_undoHelper, m_trackIndex);
-        storeClipXml(m_undoHelper, m_model, m_trackIndex, m_clipIndex);
-    }
 }
 
 void RemoveCommand::redo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "clipIndex" << m_clipIndex;
+
+    int clipIndex = m_clipIndex;
+    if (!m_rippleAllTracks) {
+        if (!m_clip.producer.is_valid()) {
+            if (!snapshotPlaylistClip(m_model, m_trackIndex, m_clipIndex, m_clip)
+                || !m_clip.producer.is_valid()) {
+                reportUndoFailure(QStringLiteral("Unable to snapshot removed clip %1 %2")
+                                      .arg(m_trackIndex)
+                                      .arg(m_clipIndex));
+            }
+        } else if (m_clip.start >= 0) {
+            clipIndex = m_model.clipIndex(m_trackIndex, m_clip.start);
+        }
+    }
 
     if (m_rippleMarkers) {
         // Remove and shift markers as appropriate
@@ -540,8 +595,8 @@ void RemoveCommand::redo()
             QScopedPointer<Mlt::Producer> track(m_model.tractor()->track(mlt_index));
             if (track && track->is_valid()) {
                 Mlt::Playlist playlist(*track);
-                m_markerRemoveStart = playlist.clip_start(m_clipIndex);
-                m_markerRemoveEnd = m_markerRemoveStart + playlist.clip_length(m_clipIndex);
+                m_markerRemoveStart = playlist.clip_start(clipIndex);
+                m_markerRemoveEnd = m_markerRemoveStart + playlist.clip_length(clipIndex);
             }
         }
         if (m_markers.size() > 0 && m_markerRemoveStart >= 0) {
@@ -570,15 +625,23 @@ void RemoveCommand::redo()
         }
     }
 
-    m_undoHelper.recordBeforeState();
-    m_model.removeClip(m_trackIndex, m_clipIndex, m_rippleAllTracks);
-    m_undoHelper.recordAfterState();
+    if (m_rippleAllTracks) {
+        m_undoHelper.recordBeforeState();
+        m_model.removeClip(m_trackIndex, clipIndex, m_rippleAllTracks);
+        m_undoHelper.recordAfterState();
+        return;
+    }
+    m_model.removeClip(m_trackIndex, clipIndex, false);
 }
 
 void RemoveCommand::undo()
 {
     LOG_DEBUG() << "trackIndex" << m_trackIndex << "clipIndex" << m_clipIndex;
-    m_undoHelper.undoChanges();
+    if (m_rippleAllTracks) {
+        m_undoHelper.undoChanges();
+    } else {
+        restorePlaylistClip(m_model, m_trackIndex, m_clip, true);
+    }
     if (m_rippleMarkers && m_markerRemoveStart >= 0) {
         m_markersModel.doReplace(m_markers);
     }

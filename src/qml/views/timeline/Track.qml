@@ -98,7 +98,12 @@ Rectangle {
                 trackRoot.layoutEpoch;
                 return typeof model.start !== 'undefined' ? model.start : 0;
             }
-            onClipDurationChanged: trackRoot.relayoutClips()
+            onClipDurationChanged: {
+                // Blank merge does not move later clips. Relayouting then
+                // re-reads StartRole (clip_info) for every item on the track.
+                if (!isBlank)
+                    trackRoot.relayoutClips();
+            }
             isBlank: typeof model.blank !== 'undefined' ? model.blank : false
             isAudio: typeof model.audio !== 'undefined' ? model.audio : false
             isTransition: typeof model.isTransition !== 'undefined' ? model.isTransition : false
@@ -313,21 +318,22 @@ Rectangle {
         id: clipRow
 
         height: parent.height
+        // Last clip's end is the track length. Walking every clip re-ran on
+        // any geometry change and stalled large projects.
         width: {
-            let end = 0;
-            for (let i = 0; i < repeater.count; i++) {
-                const clip = repeater.itemAt(i);
-                if (clip)
-                    end = Math.max(end, clip.clipPx + clip.clipPxW);
-            }
-            return Math.max(end, 1);
+            const n = repeater.count;
+            if (n <= 0)
+                return 1;
+            const last = repeater.itemAt(n - 1);
+            if (!last)
+                return 1;
+            return Math.max(1, last.clipPx + last.clipPxW);
         }
 
         Repeater {
             id: repeater
 
             model: trackModel
-            onCountChanged: Qt.callLater(trackRoot.relayoutClips)
         }
     }
 }

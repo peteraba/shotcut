@@ -150,6 +150,12 @@ Rectangle {
     }
 
     onElidedChanged: considerThumbnails()
+    onIsBlankChanged: {
+        if (isBlank)
+            thumbnailsLoaded = false;
+        else
+            considerThumbnails();
+    }
     Component.onCompleted: considerThumbnails()
 
     Connections {
